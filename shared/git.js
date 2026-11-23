@@ -5,7 +5,8 @@ export const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", 
 const US = "\x1f";
 export const LOG_FORMAT = `--format=${US}%h${US}%s${US}%D${US}%an${US}%ct${US}%H`;
 export const ICON = { ok: "✓", fail: "✗", run: "●", none: "–" };
-export const firstLine = (s) => (s ?? "").trim().split("\n")[0].slice(0, 160);
+// glab boxes its errors: a line holding only "ERROR" comes first, the message after it.
+export const firstLine = (s) => ((s ?? "").split("\n").map((l) => l.trim()).find((l) => l && l !== "ERROR") ?? "").slice(0, 160);
 
 export function parseLog(text) {
   return text.split("\n").filter((l) => l.trim()).map((line) => {
@@ -29,6 +30,12 @@ export function ago(seconds, now) {
 export function splitSubject(s) {
   const m = /^\w+(\([^)]*\))?!?: /.exec(s);
   return m ? [m[0], s.slice(m[0].length)] : ["", s];
+}
+
+// "host/group/project" for glab -R, from an https, scp-style or ssh:// remote URL.
+export function remoteRepo(url) {
+  const m = /^(?:[a-z+]+:\/\/)?(?:[^@/]+@)?([^/:]+)(?::\d+(?=\/))?[:/](.+?)(?:\.git)?\/?$/i.exec(url ?? "");
+  return m ? `${m[1]}/${m[2]}` : null;
 }
 
 // gitlabHosts: self-hosted GitLab hosts, from `git config --get-all herdr.gitlab-host`.

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { parseLog, ago, splitSubject, remoteKind, ciState, remoteData, issueRows, summary, showRows, parseShow, samePath, parseWorktrees, fetchError, fetchDue, fetchResult, FETCH_EVERY, logRefs } from "../shared/git.js";
+import { parseLog, ago, splitSubject, remoteKind, remoteRepo, firstLine,ciState, remoteData, issueRows, summary, showRows, parseShow, samePath, parseWorktrees, fetchError, fetchDue, fetchResult, FETCH_EVERY, logRefs } from "../shared/git.js";
 
 const US = "\x1f";
 
@@ -41,6 +41,15 @@ test("remoteKind picks the CLI by host, null for others", () => {
   assert.equal(remoteKind("https://git.example.com/team/app"), null);
   assert.equal(remoteKind("https://bitbucket.org/a/b.git"), null);
   assert.equal(remoteKind(""), null);
+});
+
+test("remoteRepo gives host/path for glab -R; firstLine skips glab's ERROR box line", () => {
+  assert.equal(remoteRepo("https://git.example.com/s2/app"), "git.example.com/s2/app");
+  assert.equal(remoteRepo("git@git.example.com:team/sub/x.git"), "git.example.com/team/sub/x");
+  assert.equal(remoteRepo("ssh://git@git.example.com:2222/team/x.git"), "git.example.com/team/x");
+  assert.equal(remoteRepo(""), null);
+  assert.equal(firstLine("          \n   ERROR  \n          \n  Get https://h/api: 403 {message: 403 Forbidden}.   \n"), "Get https://h/api: 403 {message: 403 Forbidden}.");
+  assert.equal(firstLine("fatal: no\nmore"), "fatal: no");
 });
 
 test("ciState folds gh runs, gh rollups and gitlab pipelines to ok/fail/run/none", () => {

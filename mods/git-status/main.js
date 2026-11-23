@@ -2,7 +2,7 @@ import { View, div } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { panes, focused, exec, run, theme, shared, setShared, nextCommand, checking } from "herdr";
 // git.js / repo.js come from the repo's shared/ folder: install.ps1 copies them in (mods can't import across folders).
-import { firstLine, remoteKind, remoteData, issueRows, summary, defaultBase, mergedBranches, fetchError, fetchDue, fetchResult, fetchStopped } from "./git.js";
+import { firstLine, remoteKind, remoteRepo,remoteData, issueRows, summary, defaultBase, mergedBranches, fetchError, fetchDue, fetchResult, fetchStopped } from "./git.js";
 import { repoCwd, remoteKey, gitIn } from "./repo.js";
 
 const CLI = {
@@ -95,13 +95,17 @@ export default class GitStatus extends View {
     const kind = remoteKind(url.stdout.trim(), hosts.code === 0 ? hosts.stdout.split("\n").map((h) => h.trim()).filter(Boolean) : []);
     if (!kind) return this.store(root, { kind: null, error: "不支援的遠端" });
     const cli = CLI[kind][0][0];
+    // Parallel glab calls each guessing the repo from the remotes fail at random ("GITLAB_HOST" mismatch): name it.
+    const repo = kind === "gitlab" ? ["-R", remoteRepo(url.stdout.trim())] : [];
     try {
-      const [pr, ci, issue] = await Promise.all(CLI[kind].map(([cmd, args]) => exec(cmd, args, { cwd: root, timeout: 20000 })));
-      const bad = [pr, ci].find((r) => r.code !== 0);
-      if (bad) return this.store(root, { kind, error: `${cli}：${firstLine(bad.stderr || bad.stdout)}` });
+      // Self-hosted GitLab can take 30 s+ per call, slower still with three in parallel.
+      const [pr, ci, issue] = await Promise.all(CLI[kind].map(([cmd, args]) => exec(cmd, [...args, ...repo], { cwd: root, timeout: 90000 })));
+      if (pr.code !== 0) return this.store(root, { kind, error: `${cli}：${firstLine(pr.stderr || pr.stdout)}` });
+      // Pipelines can be off or forbidden (403) per project, like issues: show the MRs without CI state.
+      const runs = ci.code === 0 ? JSON.parse(ci.stdout) : [];
       // Issues can be switched off per repo: that failure must not hide the PRs.
       const issues = issue.code === 0 ? { issues: issueRows(kind, JSON.parse(issue.stdout)) } : { issues: [], issueError: `${cli}：${firstLine(issue.stderr || issue.stdout)}` };
-      this.store(root, { kind, ...remoteData(kind, JSON.parse(pr.stdout), JSON.parse(ci.stdout)), ...issues });
+      this.store(root, { kind, ...remoteData(kind, JSON.parse(pr.stdout), runs), ...issues });
     } catch (e) {
       this.store(root, { kind, error: `${cli}：${firstLine(String(e))}` });
     }

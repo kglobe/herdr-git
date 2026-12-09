@@ -97,40 +97,30 @@ export function summary(remote, branch, deletable, fetchErr) {
 }
 
 // Text draws a tab as nothing: pad each to the next 4-column stop. Copied from the changes mod.
-const untab = (text) => text.replace(/[^\t]*\t/g, (s) => s.slice(0, -1).padEnd((s.length - 1) - (s.length - 1) % 4 + 4));
+export const untab = (text) => text.replace(/[^\t]*\t/g, (s) => s.slice(0, -1).padEnd((s.length - 1) - (s.length - 1) % 4 + 4));
 
-// Patch lines that only repeat what the file header and line numbers already say.
-const NOISE = /^(index |--- |\+\+\+ |(new|deleted) file mode|old mode|new mode|similarity index|rename (from|to) )/;
-
-// Patch rows, numbered (old and new side) inside hunks only (the changes mod's diffRows numbers every line).
-// "diff --git" becomes a file header; a hunk header keeps only its function context.
-export function showRows(lines) {
-  let old = 0, next = 0, hunk = false;
-  return lines.flatMap((line) => {
-    const file = /^diff --git a\/.* b\/(.*)$/.exec(line);
-    if (file) { hunk = false; return [{ kind: "gap", text: " " }, { kind: "file", text: file[1] }]; }
-    const match = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@ ?(.*)$/.exec(line);
-    if (match) { old = +match[1]; next = +match[2]; hunk = true; return { kind: "@", text: `@@ -${old} +${next} @@  ${untab(match[3])}`.trimEnd() }; }
-    if (!hunk && NOISE.test(line)) return [];
-    const kind = line[0];
-    if (!hunk || !"-+ ".includes(kind)) return { kind: "", text: untab(line) || " " };
-    return { kind, old: kind === "+" ? undefined : old++, new: kind === "-" ? undefined : next++, text: untab(line.slice(1)) || " " };
-  });
+// numstat's path of a renamed file, "a => b" or "dir/{a => b}/f", as the path now and before.
+export function renamePaths(p) {
+  const brace = /^(.*)\{(.*) => (.*)\}(.*)$/.exec(p);
+  const tidy = (s) => s.replace(/\/{2,}/g, "/").replace(/^\//, "");
+  if (brace) return { path: tidy(brace[1] + brace[3] + brace[4]), old: tidy(brace[1] + brace[2] + brace[4]) };
+  const plain = p.split(" => ");
+  return plain.length === 2 ? { path: plain[1], old: plain[0] } : { path: p, old: null };
 }
 
 const RS = "\x1e";
 export const SHOW_FORMAT = `--format=%h${US}%an${US}%ad${US}%B${RS}`;
 
-// `git show SHOW_FORMAT --date=... --numstat -p` → detail rows: title, meta, message body, per-file +/- counts, then the patch.
+// `git show SHOW_FORMAT --date=... --numstat` → detail rows: title, meta, message body, then per-file +/- counts.
+// The patch itself is the git-diff pane's, one file at a time.
 export function parseShow(text) {
   const at = text.indexOf(RS);
   const [hash, author, date, ...msg] = text.slice(0, at).split(US);
   const [subject, ...body] = msg.join(US).trim().split("\n");
-  const lines = text.slice(at + 1).replace(/^\n+/, "").replace(/\n$/, "").split("\n");
-  const cut = lines.findIndex((l) => l.startsWith("diff "));
-  const stat = (cut < 0 ? lines : lines.slice(0, cut)).filter(Boolean).map((l) => {
+  const stat = text.slice(at + 1).split("\n").filter(Boolean).map((l) => {
     const [add, del, ...path] = l.split("\t");
-    return { kind: "stat", add, del, text: path.join("\t") };
+    const text = path.join("\t");
+    return { kind: "stat", add, del, text, ...renamePaths(text) };
   });
   // Binary files count "-": they add nothing to the totals or the bar scale.
   const sum = (key) => stat.reduce((n, s) => n + (+s[key] || 0), 0);
@@ -142,9 +132,130 @@ export function parseShow(text) {
   // Trailers (Co-Authored-By…) go after the file list: they say least about what changed.
   return [
     { kind: "title", text: subject || " " }, { kind: "meta", hash, text: `${author} · ${date}` },
-    ...prose.filter((r) => r.kind === "body").filter((r, i, a) => a.slice(i).some((x) => x.text.trim())), ...stat, ...prose.filter((r) => r.kind === "trailer"),
-    ...showRows(cut < 0 ? [] : lines.slice(cut)),
+    // Trailers (Co-Authored-By…) are left out: every commit has one and it says nothing about the change.
+    ...prose.filter((r) => r.kind === "body").filter((r, i, a) => a.slice(i).some((x) => x.text.trim())), ...stat,
   ];
+}
+
+// Columns a string takes in a monospace font: CJK, fullwidth forms and emoji take two.
+const WIDE = /[ᄀ-ᅟ⺀-꓏가-힣豈-﫿︰-﹏＀-｠￠-￦\u{1f300}-\u{1faff}\u{20000}-\u{3fffd}]/u;
+export const cells = (s) => { let n = 0; for (const ch of s) n += WIDE.test(ch) ? 2 : 1; return n; };
+
+// A line's parts ({ text, mark }) as visual lines of at most `cols` columns, marks kept on their pieces.
+export function wrapParts(parts, cols) {
+  const rows = [[]];
+  let used = 0;
+  // A line may end after a space, or on either side of a wide char; elsewhere would split a word or operator.
+  const can = (a, b) => a.ch === " " || a.w === 2 || b.w === 2;
+  for (const { text, mark } of parts) {
+    for (const ch of text) {
+      const c = { ch, mark, w: WIDE.test(ch) ? 2 : 1 };
+      const row = rows[rows.length - 1];
+      if (used + c.w > cols && used > 0) {
+        let cut = row.length;
+        while (cut > 1 && !can(row[cut - 1], row[cut] ?? c)) cut--;
+        const tail = row.slice(cut), width = tail.reduce((s, x) => s + x.w, 0);
+        if (cut === 1 || width + c.w > cols) { rows.push([]); used = 0; } // no break point: cut mid-word
+        else { row.length = cut; rows.push(tail); used = width; }
+      }
+      rows[rows.length - 1].push(c);
+      used += c.w;
+    }
+  }
+  return rows.map((row) => {
+    const line = [];
+    for (const { ch, mark } of row) {
+      const last = line[line.length - 1];
+      if (last && last.mark === mark) last.text += ch; else line.push({ text: ch, mark });
+    }
+    return line.length ? line : [{ text: "", mark: false }];
+  });
+}
+
+// One file's `git show -p` → { hunks: [{ old, next, note, lines: [{ kind: " "|"-"|"+", text }] }], binary }.
+// Lines before the first @@ (diff --git, index, ---/+++, mode, rename) only repeat what the header shows.
+export function parsePatch(text) {
+  const hunks = [];
+  for (const line of text.split("\n")) {
+    const at = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@ ?(.*)$/.exec(line);
+    if (at) { hunks.push({ old: +at[1], next: +at[2], note: at[3], lines: [] }); continue; }
+    const h = hunks[hunks.length - 1];
+    if (h && line && "-+ ".includes(line[0])) h.lines.push({ kind: line[0], text: line.slice(1) });
+  }
+  return { hunks, binary: !hunks.length && /^Binary files /m.test(text) };
+}
+
+// Rows to draw, unified ({ kind, old?, next?, text, pair? }) or split ({ left, right }, each { kind, n, text, pair? } or null),
+// with a { kind: "hunk" } row per hunk. `pair`: the line a removed line was replaced by (and back), for wordMarks.
+export function diffRows(hunks, mode) {
+  const rows = [];
+  for (const h of hunks) {
+    // The line numbers already say where a hunk starts; keep only the enclosing function git names.
+    rows.push({ kind: "hunk", text: h.note.trim() });
+    let old = h.old, next = h.next, i = 0;
+    while (i < h.lines.length) {
+      if (h.lines[i].kind === " ") {
+        const text = h.lines[i++].text;
+        rows.push(mode === "split" ? { left: { kind: " ", n: old++, text }, right: { kind: " ", n: next++, text } } : { kind: " ", old: old++, next: next++, text });
+        continue;
+      }
+      const del = [], add = [];
+      while (h.lines[i]?.kind === "-") del.push({ n: old++, text: h.lines[i++].text });
+      while (h.lines[i]?.kind === "+") add.push({ n: next++, text: h.lines[i++].text });
+      if (mode === "split") {
+        for (let k = 0; k < Math.max(del.length, add.length); k++) {
+          const a = del[k], b = add[k];
+          rows.push({ left: a ? { kind: "-", n: a.n, text: a.text, pair: b?.text ?? null } : null, right: b ? { kind: "+", n: b.n, text: b.text, pair: a?.text ?? null } : null });
+        }
+      } else {
+        del.forEach((l, k) => rows.push({ kind: "-", old: l.n, text: l.text, pair: add[k]?.text ?? null }));
+        add.forEach((l, k) => rows.push({ kind: "+", next: l.n, text: l.text, pair: del[k]?.text ?? null }));
+      }
+    }
+  }
+  return rows;
+}
+
+// Words, runs of space, and any other single character.
+const tokens = (text) => text.match(/[\p{L}\p{N}_]+|\s+|[^\p{L}\p{N}_\s]/gu) ?? [];
+
+// The [start, end) ranges of `text` that `other` lacks (longest common token run), or null when there is
+// nothing to compare or the lines share under 30% of their non-space text (then the whole line changed).
+export function wordMarks(text, other) {
+  if (other == null || text === other) return null;
+  const a = tokens(text), b = tokens(other);
+  // The table is a.length × b.length: long lines are left unmarked.
+  if (!a.length || !b.length || a.length > 300 || b.length > 300) return null;
+  const w = b.length + 1, lcs = new Uint16Array((a.length + 1) * w);
+  for (let i = a.length - 1; i >= 0; i--)
+    for (let j = b.length - 1; j >= 0; j--)
+      lcs[i * w + j] = a[i] === b[j] ? lcs[(i + 1) * w + j + 1] + 1 : Math.max(lcs[(i + 1) * w + j], lcs[i * w + j + 1]);
+  const out = [];
+  let i = 0, j = 0, at = 0, kept = 0, total = 0;
+  while (i < a.length) {
+    const len = a[i].length, solid = Boolean(a[i].trim());
+    if (j < b.length && a[i] === b[j]) { if (solid) { kept += len; total += len; } i++; j++; at += len; continue; }
+    if (j < b.length && lcs[i * w + j + 1] >= lcs[(i + 1) * w + j]) { j++; continue; }
+    const last = out[out.length - 1];
+    if (last && last[1] === at) last[1] = at + len; else out.push([at, at + len]);
+    if (solid) total += len;
+    i++; at += len;
+  }
+  return total && kept / total >= 0.3 ? out : null;
+}
+
+// A line cut at its marks into [{ text, mark }].
+export function lineParts(text, marks) {
+  if (!marks?.length) return [{ text, mark: false }];
+  const parts = [];
+  let at = 0;
+  for (const [s, e] of marks) {
+    if (s > at) parts.push({ text: text.slice(at, s), mark: false });
+    parts.push({ text: text.slice(s, e), mark: true });
+    at = e;
+  }
+  if (at < text.length) parts.push({ text: text.slice(at), mark: false });
+  return parts;
 }
 
 export function parseWorktrees(text) {

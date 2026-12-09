@@ -1,8 +1,9 @@
 # herdr-git
 
-給 herdr-app 用的兩個 mod，在 Herdr 裡看目前 repo 的 git 狀態。全部唯讀，不會寫進 `.git`。
+給 herdr-app 用的三個 mod，在 Herdr 裡看目前 repo 的 git 狀態。全部唯讀，不會寫進 `.git`。
 
 - git-graph：主區的面板，有 Graph、PR/MR、Issue 三個分頁。
+- git-diff：在 git-graph 點 commit 的檔案時，從旁邊開出來看那個檔案的 diff。
 - git-status：底部狀態列右邊的摘要，例如 `MR !12 ✗ · CI ● · 2 分支可刪`。
 
 ## 安裝
@@ -26,11 +27,11 @@ pwsh -File install.ps1
 
 install.ps1 會做這些事：
 
-1. 把兩個 mod 和 `shared/*.js` 複製到 `mods/` 底下
+1. 把三個 mod 和 `shared/*.js` 複製到 `mods/` 底下
 2. 從內建 tabs clone 出 `tabs-git`，加上 Git 按鈕
 3. 把 `main-wintoast` 的狀態列改成左右兩格，右格放 git-status，tabs 換成 tabs-git
 4. 在 `keys.json` 加 `ctrl-shift-g`
-5. 對三個 mod 跑 `herdr-app check`，有錯就停下來
+5. 對四個 mod 跑 `herdr-app check`，有錯就停下來
 6. 裝過 agent-home 的 Repos、Progress 面板（`mods/home-repo/home.json` 存在）的話，接著跑 agent-home 的 `herdr/install.ps1`。tabs-git 重建後那兩顆按鈕會不見，要靠它補回來
 
 重跑不會重複套用。拉了新版或 herdr-app 更新內建 tabs 之後，再跑一次就會更新。
@@ -63,15 +64,28 @@ git config --global --add herdr.gitlab-host git.example.com
 
 畫出 `git log --graph`，最多 300 筆。refs 有變動（commit、切分支、fetch）時會自動重畫。
 
-- 上方的「所有分支」「目前分支」切換要畫哪些分支。「目前分支」只畫 HEAD 和遠端上同名的分支
+- 上方「所有分支」「遠端」兩顆開關，實心底是開。「所有分支」關掉只畫 HEAD 和遠端上同名的分支
 - 「遠端」關掉後，不畫遠端分支，本地 commit 上也不再標 `origin/...`
 - 右上角顯示 repo 名稱和目前分支
 - 空心圓點是還沒 push 的 commit，分支名稱旁邊會標「↑ 未push」
 - 已經合併進預設分支的本地分支標成「已合併，可刪」
 - 目前的 HEAD 用實心底色標出來
-- 點一筆 commit，下半部會顯示 `git show` 的內容。按右上角的 ✕ 或再點同一筆就關掉
+- 點一筆 commit，下半部會顯示 commit 訊息（依寬度換行，不顯示 Co-Authored-By 這類尾註）和改了哪些檔案（各檔 +/- 行數）。按右上角的 ✕ 或再點同一筆就關掉
+- 點下半部的檔案，旁邊會開 git-diff 窗格顯示那個檔案的 diff。已經開著的話就換成新點的檔案
 - repo 有多個 worktree 時，上方會多一列 worktree，點了就切過去
 - 面板寬度到 720 px 以上，會多顯示 hash 和作者
+
+### git-diff 窗格
+
+一個 tab 一個，從 git-graph 往右切出來。唯讀。
+
+- 上方顯示檔名、灰色的資料夾（改名的話是 `← 舊路徑`）、+/- 行數，和 `‹ 2/4 ›`（第幾個檔案，點箭頭換檔案）
+- 每段改動之間用一條色帶隔開，上面寫 git 認出的所在函式
+- Unified 一欄顯示新舊兩邊的行號；Split 左舊右新並排。按 `S` 或上方的按鈕切換，會記住上次的選擇
+- 改動的行用綠底、紅底標出，一行裡真正改掉的字用深一點的顏色標。兩行差太多（共同部分不到三成）就不標字
+- 窗格寬度到 640 px 以上，左邊列出這個 commit 的所有檔案，點了就換。`J`／`↓` 下一個檔案，`K`／`↑` 上一個
+- 長的行依窗格寬度換行，在空白或中文字處斷，不會切斷英文字或運算子。一個檔案最多顯示 6000 行
+- 二進位檔只顯示「二進位檔」，不畫內容
 
 ### PR/MR 分頁
 

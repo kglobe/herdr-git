@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { parseLog, ago, splitSubject, remoteKind, remoteRepo, firstLine,ciState, remoteData, issueRows, summary, showRows, parseShow, samePath, parseWorktrees, fetchError, fetchDue, fetchResult, FETCH_EVERY, logRefs } from "../shared/git.js";
+import { parseLog, ago, splitSubject, remoteKind, remoteRepo, firstLine,ciState, remoteData, issueRows, summary, parseShow, renamePaths, parsePatch, diffRows, wordMarks, lineParts, cells, wrapParts, samePath, parseWorktrees, fetchError, fetchDue, fetchResult, FETCH_EVERY, logRefs } from "../shared/git.js";
 
 const US = "\x1f";
 
@@ -116,20 +116,85 @@ test("parseWorktrees reads porcelain blocks; detached ones say so", () => {
   assert.deepEqual(parseWorktrees(text), [{ path: "D:/GitHub/x", branch: "main" }, { path: "C:/Users/u/.herdr/worktrees/x/wayne/y", branch: "(detached)" }]);
 });
 
-test("showRows numbers hunk lines, turns diff --git into a file header and drops index/---/+++", () => {
-  const rows = showRows(["diff --git a/a.js b/a.js", "index 1..2 100644", "--- a/a.js", "+++ b/a.js", "@@ -3,2 +3,2 @@ def f():", " keep", "-old", "+new"]);
-  assert.deepEqual(rows.map((r) => [r.kind, r.old, r.new, r.text]),
-    [["gap", undefined, undefined, " "], ["file", undefined, undefined, "a.js"], ["@", undefined, undefined, "@@ -3 +3 @@  def f():"], [" ", 3, 3, "keep"], ["-", 4, undefined, "old"], ["+", undefined, 4, "new"]]);
+test("parseShow splits header, message, trailers and numstat, with each file's path", () => {
+  const text = "abc1234\x1fWayne\x1f2026-11-17 12:04\x1ffix: x\n\nwhy\n\nCo-Authored-By: C <c@x>\n\x1e\n2\t1\ta.js\n-\t-\timg.png\n0\t0\tsrc/{old => new}/b.js\n";
+  const rows = parseShow(text);
+  // Trailers (Co-Authored-By…) are left out: every commit has one and it says nothing about the change.
+  assert.deepEqual(rows.map((r) => r.kind), ["title", "meta", "body", "files", "stat", "stat", "stat"]);
+  assert.deepEqual([rows[1].hash, rows[1].text], ["abc1234", "Wayne · 2026-11-17 12:04"]);
+  assert.deepEqual([rows[3].add, rows[3].del, rows[3].text], ["2", "1", "3 個檔案"]);
+  assert.deepEqual([rows[4].add, rows[4].del, rows[4].text, rows[4].max, rows[4].path], ["2", "1", "a.js", 3, "a.js"]);
+  assert.deepEqual([rows[6].path, rows[6].old], ["src/new/b.js", "src/old/b.js"]);
 });
 
-test("parseShow splits header, message, trailers, numstat and patch", () => {
-  const text = "abc1234\x1fWayne\x1f2026-11-17 12:04\x1ffix: x\n\nwhy\n\nCo-Authored-By: C <c@x>\n\x1e\n2\t1\ta.js\n-\t-\timg.png\n\ndiff --git a/a.js b/a.js\n@@ -1 +1 @@\n-a\n+b\n";
-  assert.deepEqual(parseShow(text).map((r) => r.kind),
-    ["title", "meta", "body", "files", "stat", "stat", "trailer", "gap", "file", "@", "-", "+"]);
-  const rows = parseShow(text);
-  assert.deepEqual([rows[1].hash, rows[1].text], ["abc1234", "Wayne · 2026-11-17 12:04"]);
-  assert.deepEqual([rows[3].add, rows[3].del, rows[3].text], ["2", "1", "2 個檔案"]);
-  assert.deepEqual([rows[4].add, rows[4].del, rows[4].text, rows[4].max], ["2", "1", "a.js", 3]);
+test("renamePaths reads numstat's rename forms; a plain path has no old one", () => {
+  assert.deepEqual(renamePaths("a.js"), { path: "a.js", old: null });
+  assert.deepEqual(renamePaths("x.js => y.js"), { path: "y.js", old: "x.js" });
+  assert.deepEqual(renamePaths("src/{a => b}/c.js"), { path: "src/b/c.js", old: "src/a/c.js" });
+  assert.deepEqual(renamePaths("src/{ => sub}/c.js"), { path: "src/sub/c.js", old: "src/c.js" });
+});
+
+test("parsePatch keeps hunks with their start lines and context, and skips the file header", () => {
+  const d = parsePatch("diff --git a/a.js b/a.js\nindex 1..2 100644\n--- a/a.js\n+++ b/a.js\n@@ -3,2 +3,3 @@ function f() {\n keep\n-old\n+new\n+more\n\\ No newline at end of file\n");
+  assert.equal(d.binary, false);
+  assert.deepEqual(d.hunks.map((h) => [h.old, h.next, h.note]), [[3, 3, "function f() {"]]);
+  assert.deepEqual(d.hunks[0].lines, [{ kind: " ", text: "keep" }, { kind: "-", text: "old" }, { kind: "+", text: "new" }, { kind: "+", text: "more" }]);
+  assert.equal(parsePatch("diff --git a/i.png b/i.png\nBinary files a/i.png and b/i.png differ\n").binary, true);
+});
+
+test("diffRows numbers lines and pairs each removed line with the one that replaced it", () => {
+  const { hunks } = parsePatch("@@ -3,2 +3,3 @@ f\n keep\n-old\n+new\n+more\n");
+  assert.deepEqual(diffRows(hunks, "unified"), [
+    { kind: "hunk", text: "f" },
+    { kind: " ", old: 3, next: 3, text: "keep" },
+    { kind: "-", old: 4, text: "old", pair: "new" },
+    { kind: "+", next: 4, text: "new", pair: "old" },
+    { kind: "+", next: 5, text: "more", pair: null },
+  ]);
+  assert.deepEqual(diffRows(hunks, "split").slice(1), [
+    { left: { kind: " ", n: 3, text: "keep" }, right: { kind: " ", n: 3, text: "keep" } },
+    { left: { kind: "-", n: 4, text: "old", pair: "new" }, right: { kind: "+", n: 4, text: "new", pair: "old" } },
+    { left: null, right: { kind: "+", n: 5, text: "more", pair: null } },
+  ]);
+});
+
+test("wordMarks marks the words a line changed, nothing when the lines share too little", () => {
+  assert.deepEqual(wordMarks("let a = 1;", "let a = 2;"), [[8, 9]]);
+  assert.deepEqual(wordMarks("let a = 2;", "let a = 1;"), [[8, 9]]);
+  assert.equal(wordMarks("abc", null), null);
+  assert.equal(wordMarks("same", "same"), null);
+  assert.equal(wordMarks("totally different words", "nothing alike here"), null);
+});
+
+test("cells counts wide (CJK) characters as two columns", () => {
+  assert.equal(cells("ab"), 2);
+  assert.equal(cells("同步ab"), 6);
+});
+
+test("wrapParts breaks marked parts into lines of at most cols columns, keeping marks", () => {
+  const parts = [{ text: "abcd", mark: false }, { text: "ef", mark: true }];
+  assert.deepEqual(wrapParts(parts, 3), [
+    [{ text: "abc", mark: false }],
+    [{ text: "d", mark: false }, { text: "ef", mark: true }],
+  ]);
+  assert.deepEqual(wrapParts([{ text: "同步a", mark: false }], 3), [[{ text: "同", mark: false }], [{ text: "步a", mark: false }]]);
+  assert.deepEqual(wrapParts([{ text: "", mark: false }], 3), [[{ text: "", mark: false }]]);
+});
+
+test("wrapParts breaks after a space or beside a wide char, never inside a word or operator", () => {
+  const text = (lines) => lines.map((l) => l.map((p) => p.text).join(""));
+  assert.deepEqual(text(wrapParts([{ text: "ln.code !== 0 ? up", mark: false }], 10)), ["ln.code ", "!== 0 ? up"]);
+  assert.deepEqual(text(wrapParts([{ text: "a 改成ok", mark: false }], 6)), ["a 改成", "ok"]);
+  assert.deepEqual(text(wrapParts([{ text: "abcdefgh", mark: false }], 3)), ["abc", "def", "gh"]);
+  assert.deepEqual(wrapParts([{ text: "x sy", mark: false }, { text: "nc", mark: true }], 5), [
+    [{ text: "x ", mark: false }],
+    [{ text: "sy", mark: false }, { text: "nc", mark: true }],
+  ]);
+});
+
+test("lineParts cuts a line at its marks; no marks is one plain part", () => {
+  assert.deepEqual(lineParts("let a = 1;", [[8, 9]]), [{ text: "let a = ", mark: false }, { text: "1", mark: true }, { text: ";", mark: false }]);
+  assert.deepEqual(lineParts("abc", null), [{ text: "abc", mark: false }]);
 });
 
 test("samePath ignores slash direction, case and trailing slash", () => {

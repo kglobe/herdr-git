@@ -1,11 +1,11 @@
-# Installs git-graph and git-status, a tabs-git clone of the tabs mod with a Git button, a
+# Installs git-graph, git-diff and git-status, a tabs-git clone of the tabs mod with a Git button, a
 # git-status block in main-wintoast's status row and ctrl-shift-g. Re-run to update.
 $ErrorActionPreference = 'Stop'
 $app = if ($env:HERDR_APP_HOME) { $env:HERDR_APP_HOME } else { "$env:USERPROFILE\.config\herdr-app" }
 $herdr = "$env:LOCALAPPDATA\Programs\herdr-app\herdr-app.exe"
 
 # Mods can't import outside their own folder: each gets its own copy of shared/.
-foreach ($name in 'git-graph', 'git-status') {
+foreach ($name in 'git-graph', 'git-status', 'git-diff') {
     $dir = "$app\mods\$name"
     # A new mod folder whose main.js Herdr sees before mod.json gets the default place (right, 320 px)
     # in the layout: build it outside mods\ and move it in whole.
@@ -59,7 +59,7 @@ if (-not $k.global.'ctrl-shift-g') {
     [IO.File]::WriteAllText($keys, ($k | ConvertTo-Json -Depth 100))
 }
 
-foreach ($name in 'git-graph', 'git-status', 'tabs-git') {
+foreach ($name in 'git-graph', 'git-status', 'git-diff', 'tabs-git') {
     & $herdr check "$app\mods\$name"
     if ($LASTEXITCODE) { throw "herdr-app check $name failed" }
 }

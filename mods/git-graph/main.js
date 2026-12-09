@@ -1,8 +1,8 @@
 import { View, div, svg, PathBuilder } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, v_virtual_list } from "gpui-base";
-import { spaces, run, theme, settings, shared, watchFolder, checking, props } from "herdr";
+import { spaces, panes, focused, run, theme, settings, shared, setShared, watchFolder, checking, props } from "herdr";
 // git.js / repo.js come from the repo's shared/ folder: install.ps1 copies them in (mods can't import across folders).
-import { LOG_FORMAT, SHOW_FORMAT, ICON, firstLine, parseLog, ago, splitSubject, parseWorktrees, parseShow, samePath, defaultBase, mergedBranches, logRefs } from "./git.js";
+import { LOG_FORMAT, SHOW_FORMAT, ICON, firstLine, parseLog, ago, splitSubject, parseWorktrees, parseShow, samePath, defaultBase, mergedBranches, logRefs, wrapParts } from "./git.js";
 import { repoCwd, remoteKey, gitIn } from "./repo.js";
 
 const LIMIT = 300;
@@ -12,12 +12,12 @@ const LANES = ["#5cc8d6", "#e5c07b", "#7aa7ff", "#f08a7e", "#8fc98a", "#e58fb0"]
 const laneColor = (p) => LANES[((p + 1) >> 1) % LANES.length];
 // Graph geometry: px per --graph text column, commit row height, connector-only row height.
 const CW = 7, ROW = 22, LINK = 12, DETAIL_ROW = 22;
-const FADE = Array.from({ length: 12 }, (_, i) => Math.round((255 * (i + 1)) / 13).toString(16).padStart(2, "0"));
+// A column of the 12 px UI font (CJK takes two), for wrapping the commit message.
+const BODY_CW = 6.5;
 // Only ref moves change the graph; index, objects, logs and FETCH_HEAD churn on every IDE poll or gc.
 const REF_CHANGE = /[\\/](HEAD|packed-refs)$|[\\/]refs[\\/]/;
 
-// One row of the commit detail (parseShow kinds). Message rows use the UI font; file and code rows use mono.
-// Code rows keep the changes mod's diff look.
+// One row of the commit detail (parseShow kinds). Message rows use the UI font; file rows use mono.
 // git --stat's bar in 5 cells: length by the file's share of the biggest change, green/red by its own mix.
 function statBar(add, del, max, t) {
   const a = +add || 0, d = +del || 0, n = a + d ? Math.max(1, Math.round((5 * (a + d)) / max)) : 0, g = n && Math.round((n * a) / (a + d));
@@ -25,34 +25,29 @@ function statBar(add, del, max, t) {
     div().w(6).h(6).rounded(1).bg(i < g ? t.ansi2 : i < n ? t.ansi1 : t.border)));
 }
 
-function diffRow({ kind, old, new: next, hash, text, add, del, max }, t, mono) {
+// A stat row is a file: clicking it opens its diff (picked: the one the diff pane shows).
+function detailRow({ kind, hash, text, add, del, max }, t, mono, picked) {
   const row = () => h_flex().w_full().h(DETAIL_ROW).flex_none().px(14).items_center();
-  const num = (n) => div().w(32).flex_none().text_right().text_color(t.dim).child(n === undefined ? "" : String(n));
-  if (kind === "gap") return row();
-  if (kind === "title") return row().text_size(13.5).font_semibold().child(div().truncate().child(text));
-  if (kind === "meta") return row().gap(8).text_size(11.5).text_color(t.dim)
-    .when(Boolean(hash), (e) => e.child(div().font_family(mono).text_color(t.accent).child(hash))).child(text);
-  if (kind === "body") return row().text_size(12).text_color(t.muted).child(text);
-  if (kind === "trailer") return row().text_size(11).text_color(t.dim).child(text);
-  if (kind === "stat" || kind === "files") return row().gap(6).font_family(mono).text_size(11.5)
-    .child(div().w(36).flex_none().text_right().text_color(add === "0" ? t.dim : t.ansi2).child(add === "-" ? "" : `+${add}`))
-    .child(div().w(36).flex_none().text_right().text_color(del === "0" ? t.dim : t.ansi1).child(del === "-" ? "bin" : `−${del}`))
+  // The title stops short of the close button that sits over its right end.
+  if (kind === "title") return row().pr(44).text_size(13.5).font_semibold().child(div().truncate().child(text));
+  if (kind === "meta") return row().gap(8).text_size(11.5).text_color(t.muted)
+    .when(Boolean(hash), (e) => e.child(div().font_family(mono).child(hash))).child(text);
+  // Body rows come already wrapped to the pane (see wrapBody); truncate only catches a misjudged width.
+  if (kind === "body") return row().text_size(12).text_color(t.muted).child(div().truncate().child(text));
+  // A side with no lines stays blank, not "+0" / "−0".
+  return row().gap(6).font_family(mono).text_size(11.5)
+    .when(kind === "stat", (e) => e.cursor_pointer().hover((s) => s.bg(t.hover)).border_l(2).border_color(picked ? t.accent : "#00000000").when(picked, (e) => e.bg(t.selected)))
+    .child(div().w(36).flex_none().text_right().text_color(t.ansi2).child(add === "-" || add === "0" ? "" : `+${add}`))
+    .child(div().w(36).flex_none().text_right().text_color(t.ansi1).child(del === "-" ? "bin" : del === "0" ? "" : `−${del}`))
     .child(kind === "stat" ? statBar(add, del, max, t) : div().w(38).flex_none())
     .child(div().flex_1().min_w(0).truncate().when(kind === "files", (e) => e.font_semibold()).child(text));
-  if (kind === "file") return row().bg(t.raised).border_t(1).border_color(t.border).font_family(mono).text_size(11.5).font_semibold().child(text);
-  if (kind === "@") return row().bg(t.ansi4 + "14").font_family(mono).text_size(11).text_color(t.dim).child(div().truncate().child(text));
-  return h_flex().w_full().h(DETAIL_ROW).flex_none().gap(8).items_center().font_family(mono).text_size(11)
-    .when(kind === "+", (e) => e.bg(t.ansi2 + "30")).when(kind === "-", (e) => e.bg(t.ansi1 + "30"))
-    .child(h_flex().h_full().flex_none().items_center().gap(4).pr(6).bg(t.background + "a0").child(num(old)).child(num(next)))
-    .child(div().w(10).flex_none().text_color(kind === "+" ? t.ansi2 : kind === "-" ? t.ansi1 : t.dim).child(kind === " " ? "" : kind))
-    .child(div().flex_1().min_w(0).truncate().text_color(kind === "" ? t.muted : t.foreground).child(text));
 }
 
 // Read-only view of the focused repo: commit graph (local) and PR/MR + CI (remote data that git-status fetches).
 export default class GitGraph extends View {
   // props().tab: the tab to start on (agent-home's Repos panel opens this on "issue" from its issue button).
   init(_props, cx) {
-    this.tab = props()?.tab ?? "graph"; this.rows = []; this.detail = []; this.detailWidth = 300;
+    this.tab = props()?.tab ?? "graph"; this.rows = []; this.detail = [];
     this.unpushed = new Set(); this.merged = new Set(); this.remotes = []; this.trees = []; this.wide = false;
     this.all = true; this.showRemotes = true;
     if (checking()) return;
@@ -102,7 +97,7 @@ export default class GitGraph extends View {
           names.length ? git(["log", "--branches", "--not", "--remotes", "--format=%H", "-n", String(LIMIT)]) : null,
           base ? mergedBranches(git, base, current) : []]);
         if (cwd !== this.cwd) return;
-        if (root !== this.root) { this.open = null; this.detail = []; }
+        if (root !== this.root) { this.open = null; this.detail = []; this.parsed = []; }
         Object.assign(this, {
           root, branch: current, rows: parseLog(log.stdout), remotes: names, merged: new Set(merged), trees: parseWorktrees(trees.stdout), error: null,
           unpushed: new Set(ahead?.stdout.split("\n").filter(Boolean) ?? []),
@@ -115,18 +110,51 @@ export default class GitGraph extends View {
 
   pick(hash, cx) {
     this.open = this.open === hash ? null : hash;
-    this.detail = [];
+    this.detail = []; this.parsed = []; this.file = null;
     cx.notify();
     if (!this.open) return;
     const root = this.root;
     cx.spawn(async (cx) => {
-      const r = await gitIn(root)(["show", SHOW_FORMAT, "--date=format-local:%Y-%m-%d %H:%M", "--numstat", "-p", "--diff-merges=first-parent", "--no-color", "--no-ext-diff", "--no-textconv", hash]).catch(() => null);
+      // Files and counts only: a file's patch is read by the git-diff pane when it is clicked.
+      const r = await gitIn(root)(["show", SHOW_FORMAT, "--date=format-local:%Y-%m-%d %H:%M", "--numstat", "-M", "--diff-merges=first-parent", "--no-color", "--no-ext-diff", "--no-textconv", hash]).catch(() => null);
       if (this.open !== hash) return;
       const rows = r?.code === 0 ? parseShow(r.stdout).slice(0, 3000) : [{ kind: "meta", text: "無法讀取這個 commit" }];
-      this.detail = rows.map((row) => (row.text.length > 4000 ? { ...row, text: row.text.slice(0, 4000) + "…" } : row));
-      this.detailWidth = Math.max(300, ...this.detail.map((row) => (row.text.length + 1) * 7 + 100));
+      this.parsed = rows.map((row) => (row.text.length > 4000 ? { ...row, text: row.text.slice(0, 4000) + "…" } : row));
+      this.wrapBody();
       cx.notify();
     });
+  }
+
+  // The message's lines as rows that fit the pane: one row per visual line. Again when the pane is resized.
+  wrapBody() {
+    const cols = Math.max(20, Math.floor(((this.width ?? 480) - 28) / BODY_CW));
+    // A single newline in the message is the author's own wrap: join it into the paragraph, so the pane's
+    // wrap is the only one. Blank lines and list items still start a new row.
+    const rows = [];
+    for (const row of this.parsed ?? []) {
+      const prev = rows[rows.length - 1];
+      if (row.kind === "body" && prev?.kind === "body" && prev.text.trim() && row.text.trim() && !/^\s*([-*•]|\d+[.)])\s/.test(row.text)) {
+        const wide = /[^\x00-⹿]$/.test(prev.text) || /^[^\x00-⹿]/.test(row.text);
+        rows[rows.length - 1] = { ...prev, text: prev.text + (wide ? "" : " ") + row.text.trim() };
+      } else rows.push(row);
+    }
+    this.detail = rows.flatMap((row) => row.kind !== "body" ? [row]
+      : wrapParts([{ text: row.text, mark: false }], cols).map((line) => ({ kind: "body", text: line[0].text || " " })));
+  }
+
+  // The commit's file in the tab's git-diff pane: the request goes through shared state, read by the pane
+  // already there, or by the one split in beside this graph.
+  openDiff(row) {
+    const f = focused(), here = panes().filter((p) => p.tab === f?.tab);
+    const me = here.find((p) => p.mod === "git-graph"), diff = here.find((p) => p.mod === "git-diff");
+    if (!me || !this.open) return;
+    this.file = row.path;
+    const files = this.detail.filter((r) => r.kind === "stat").map(({ path, old, add, del }) => ({ path, old, add, del }));
+    // short: the same abbreviated hash this detail shows.
+    const short = this.detail.find((r) => r.kind === "meta")?.hash;
+    setShared("git-diff.open", { tab: f.tab, root: this.root, commit: this.open, short, files, path: row.path, at: Date.now() });
+    if (diff) run("pane.focus", { pane: diff.pane });
+    else run("pane.split", { pane: me.pane, direction: "right", mod: "git-diff", props: { tab: f.tab } });
   }
 
   // An open space for that checkout, else a new space there.
@@ -145,16 +173,21 @@ export default class GitGraph extends View {
     const tab = (id, label) => button(`tab-${id}`, label, this.tab === id, (_e, cx) => { this.tab = id; cx.notify(); });
     const filter = (id, label, on, set) => button(`filter-${id}`, label, on, (_e, cx) => { if (set()) { this.refresh(cx); cx.notify(); } });
     return v_flex().id("git-graph").size_full().min_h(0).bg(t.background).text_color(t.foreground).text_size(12.5)
-      .on_size_change((size, cx) => { this.width = size.width; const wide = size.width >= 720; if (wide !== this.wide) { this.wide = wide; cx.notify(); } })
+      .on_size_change((size, cx) => {
+        if (Math.abs(size.width - (this.width ?? 0)) < 1) return;
+        this.width = size.width; this.wide = size.width >= 720;
+        this.wrapBody();
+        cx.notify();
+      })
       .child(h_flex().h(38).flex_none().px(10).gap(4).items_center().border_b(1).border_color(t.border)
         .child(tab("graph", "Graph")).child(tab("pr", "PR/MR")).child(tab("issue", "Issue"))
         .when(this.tab === "graph", (e) => e.child(div().w(1).h(16).mx(4).bg(t.border))
           // set() returns whether anything changed, so clicking the active choice runs no git.
-          .child(filter("all", "所有分支", this.all, () => !this.all && (this.all = true)))
-          .child(filter("current", "目前分支", !this.all, () => this.all && !(this.all = false)))
-          .child(filter("remotes", this.showRemotes ? "✓ 遠端" : "遠端", this.showRemotes, () => { this.showRemotes = !this.showRemotes; return true; })))
+          // One toggle naming what is drawn (all branches or the current one), so the row fits a narrow pane.
+          .child(filter("all", "所有分支", this.all, () => { this.all = !this.all; return true; }).tooltip("關掉只畫目前分支"))
+          .child(filter("remotes", "遠端", this.showRemotes, () => { this.showRemotes = !this.showRemotes; return true; }).tooltip("關掉不畫遠端分支")))
         .child(div().flex_1())
-        .child(div().min_w(0).truncate().text_color(t.dim).child(this.root?.split(/[\\/]/).pop() ?? ""))
+        .child(div().min_w(0).truncate().text_color(t.muted).child(this.root?.split(/[\\/]/).pop() ?? ""))
         .when(Boolean(this.root), (e) => e.child(this.refChip(this.branch ? `HEAD -> ${this.branch}` : "HEAD", t, t.accent)))
         .child(div().id("git-refresh").size(24).flex().items_center().justify_center().rounded(6).cursor_pointer().hover((s) => s.bg(t.hover))
           .on_click((_e, cx) => { run("git-status.refresh"); if (this.tab === "graph") this.refresh(cx); })
@@ -164,12 +197,12 @@ export default class GitGraph extends View {
 
   graphView(t, mono) {
     const view = v_flex().flex_1().min_h(0);
-    if (!this.rows.length) return view.child(div().p(12).text_color(t.dim).child(this.error ?? (this.loading ? "載入中…" : "沒有資料夾")));
+    if (!this.rows.length) return view.child(div().p(12).text_color(t.muted).child(this.error ?? (this.loading ? "載入中…" : "沒有資料夾")));
     // One graph width for every row, so subjects start at the same x.
     const gw = Math.max(...this.rows.map((r) => r.graph.length)) * CW;
     return view
       .when(this.trees.length > 1, (el) => el.child(h_flex().id("git-trees").flex_none().overflow_x_scroll().px(10).py(6).gap(6).items_center().border_b(1).border_color(t.border).text_size(11.5)
-        .child(div().flex_none().text_color(t.dim).child("worktree"))
+        .child(div().flex_none().text_color(t.muted).child("worktree"))
         .children(this.trees.map((w, i) => {
           const here = samePath(w.path, this.root);
           return div().id(`tree-${i}`).flex_none().px(6).rounded(5).border_1().border_color(here ? t.accent : t.border).text_color(here ? t.foreground : t.muted)
@@ -182,13 +215,9 @@ export default class GitGraph extends View {
           .size_full().on_item_click((key, cx) => { if (!key.startsWith("link-")) this.pick(key, cx); }))
         .child(Scrollbar.vertical("git-log").absolute().inset_0()))
       .when(Boolean(this.open), (el) => el.child(div().flex_1().min_h(0).relative().border_t(1).border_color(t.accent).bg(t.chrome)
-        .child(div().id("git-show-x").size_full().overflow_x_scrollbar()
-          .child(div().w_full().min_w(this.detailWidth).h_full().pt(6).child(v_virtual_list("git-show", this.detail.length, DETAIL_ROW, (i) => String(i),
-            (range) => this.detail.slice(range.start, range.end).map((row) => diffRow(row, t, mono))).size_full())))
-        // Wider than the pane: fade the right edge so the cut-off reads as "scrolls sideways".
-        // bg() takes only a color: thin strips of rising alpha stand in for a gradient (wide ones show as steps).
-        .when(this.detailWidth > (this.width ?? Infinity), (e) => e.child(h_flex().absolute().top_0().bottom_0().right_0()
-          .children(FADE.map((a) => div().w(3).h_full().bg(t.chrome + a)))))
+        .child(div().size_full().pt(6).child(v_virtual_list("git-show", this.detail.length, DETAIL_ROW, (i) => String(i),
+          (range) => this.detail.slice(range.start, range.end).map((row) => detailRow(row, t, mono, row.kind === "stat" && row.path === this.file))).size_full()
+          .on_item_click((key, cx) => { const row = this.detail[+key]; if (row?.kind === "stat") { this.openDiff(row); cx.notify(); } })))
         .child(Scrollbar.vertical("git-show").viewport_from_layout().absolute().inset_0())
         .child(div().id("git-show-close").absolute().top(4).right(16).size(22).flex().items_center().justify_center().rounded(6).cursor_pointer()
           .bg(t.chrome).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
@@ -238,7 +267,7 @@ export default class GitGraph extends View {
       .border_l(2).border_color(this.open === r.full ? t.accent : "#00000000")
       .when(this.open === r.full, (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover))
       .child(graph)
-      .when(this.wide, (e) => e.child(div().flex_none().font_family(mono).text_size(11.5).text_color(t.dim).child(r.hash)))
+      .when(this.wide, (e) => e.child(div().flex_none().font_family(mono).text_size(11.5).text_color(t.muted).child(r.hash)))
       .child(h_flex().flex_1().min_w(0)
         .when(Boolean(prefix), (e) => e.child(div().flex_none().text_color(t.muted).child(prefix)))
         .child(div().min_w(0).truncate().child(rest)))
@@ -257,36 +286,36 @@ export default class GitGraph extends View {
     return div().flex_none().px(5).rounded(4).border_1().text_size(11)
       .when(head, (e) => e.bg(lane + "33"))
       .border_color(head ? "#00000000" : tag ? t.border : remote ? lane + "66" : lane)
-      .text_color(head ? t.foreground : remote || tag ? t.dim : gone ? t.muted : lane)
+      .text_color(head ? t.foreground : remote || tag ? t.muted : gone ? t.muted : lane)
       .child(gone ? `${name} · 已合併，可刪` : tag ? `tag ${name}` : name);
   }
 
   prView(t) {
     const data = this.root ? shared(remoteKey(this.root)) : null;
     const note = !this.root ? this.error ?? "不是 git repo" : !data ? "載入中…" : data.error;
-    if (note) return div().p(12).text_color(t.dim).child(note);
+    if (note) return div().p(12).text_color(t.muted).child(note);
     const word = data.kind === "github" ? "PR" : "MR", mine = data.pipelines.filter((p) => p.ref === this.branch).slice(0, 5);
-    const ci = (s) => div().w(14).flex_none().text_color({ ok: t.ansi2, fail: t.ansi1, run: t.working, none: t.dim }[s]).child(ICON[s]);
+    const ci = (s) => div().w(14).flex_none().text_color({ ok: t.ansi2, fail: t.ansi1, run: t.working, none: t.muted }[s]).child(ICON[s]);
     const row = (id, url) => h_flex().id(id).h(28).flex_none().px(10).gap(8).items_center().rounded(6).cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => /^https?:\/\//i.test(url ?? "") && cx.open_url(url));
-    const section = (text) => div().px(10).pt(10).pb(4).text_size(11).text_color(t.dim).child(text);
-    const empty = (text) => div().px(10).py(4).text_color(t.dim).child(text);
+    const section = (text) => div().px(10).pt(10).pb(4).text_size(11).text_color(t.muted).child(text);
+    const empty = (text) => div().px(10).py(4).text_color(t.muted).child(text);
     // ?? []: shared data stored before issues were fetched has no list yet.
     const issues = data.issues ?? [];
     if (this.tab === "issue") return v_flex().id("git-issue").flex_1().min_h(0).p(6).overflow_y_scrollbar()
       .child(section(`Issue · ${issues.length}`))
       .children(issues.map((p) => row(`issue-${p.id}`, p.url)
-        .child(div().w(56).flex_none().text_color(t.dim).child(p.id))
+        .child(div().w(56).flex_none().text_color(t.muted).child(p.id))
         .child(div().flex_1().min_w(0).truncate().child(p.title))
         .child(div().max_w(200).flex_none().truncate().text_size(11).text_color(t.muted).child(p.labels))
-        .child(div().w(130).flex_none().truncate().text_size(11).text_color(t.dim).child(p.who))))
+        .child(div().w(130).flex_none().truncate().text_size(11).text_color(t.muted).child(p.who))))
       .when(!issues.length, (e) => e.child(empty(data.issueError ?? "沒有開著的 issue")));
     return v_flex().id("git-pr").flex_1().min_h(0).p(6).overflow_y_scrollbar()
       .child(section(`${word} · ${data.prs.length}`))
       .children(data.prs.map((p) => row(`pr-${p.id}`, p.url).child(ci(p.ci))
-        .child(div().w(56).flex_none().text_color(t.dim).child(p.id))
+        .child(div().w(56).flex_none().text_color(t.muted).child(p.id))
         .child(div().flex_1().min_w(0).truncate().child(p.draft ? `[Draft] ${p.title}` : p.title))
         .child(div().max_w(200).flex_none().truncate().text_size(11).text_color(p.branch === this.branch ? t.accent : t.muted).child(p.branch))
-        .child(div().w(130).flex_none().truncate().text_size(11).text_color(t.dim).child(p.review))))
+        .child(div().w(130).flex_none().truncate().text_size(11).text_color(t.muted).child(p.review))))
       .when(!data.prs.length, (e) => e.child(empty(`沒有開著的 ${word}`)))
       .child(section(`CI · ${this.branch || "HEAD"}`))
       .children(mine.map((p, i) => row(`ci-${i}`, p.url).child(ci(p.ci)).child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(p.title || p.ref))))

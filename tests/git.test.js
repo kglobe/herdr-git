@@ -1,18 +1,18 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { parseLog, ago, splitSubject, remoteKind, remoteRepo, firstLine,ciState, remoteData, issueRows, summary, parseShow, renamePaths, parsePatch, diffRows, wordMarks, lineParts, cells, wrapParts, samePath, parseWorktrees, fetchError, fetchDue, fetchResult, FETCH_EVERY, logRefs } from "../shared/git.js";
+import { parseLog, ago, splitSubject, remoteKind, remoteRepo, firstLine,ciState, remoteData, issueRows, summary, parseShow, renamePaths, parsePatch, diffRows, wordMarks, lineParts, cells, wrapParts, samePath, parseWorktrees, fetchError, fetchDue, fetchResult, FETCH_EVERY, logRefs, defaultBase, lineCount, logMarks } from "../shared/git.js";
 
 const US = "\x1f";
 
 test("parseLog splits graph, fields and refs; graph-only lines keep the graph", () => {
   const text = [
-    `* ${US}a1b2c3d${US}fix(hooks): gate${US}HEAD -> main, origin/main, tag: v1${US}Wayne${US}1700000000${US}a1b2c3dfull`,
-    `| * ${US}9f8e7d6${US}wip${US}${US}Wayne${US}1699990000${US}9f8e7d6full`,
+    `* ${US}a1b2c3d${US}fix(hooks): gate${US}HEAD -> main, origin/main, tag: v1${US}Wayne${US}1700000000${US}a1b2c3dfull${US}p1 p2`,
+    `| * ${US}9f8e7d6${US}wip${US}${US}Wayne${US}1699990000${US}9f8e7d6full${US}`,
     "|/  ",
   ].join("\n");
   assert.deepEqual(parseLog(text), [
-    { graph: "* ", hash: "a1b2c3d", subject: "fix(hooks): gate", refs: ["HEAD -> main", "origin/main", "tag: v1"], author: "Wayne", when: "1700000000", full: "a1b2c3dfull" },
-    { graph: "| * ", hash: "9f8e7d6", subject: "wip", refs: [], author: "Wayne", when: "1699990000", full: "9f8e7d6full" },
+    { graph: "* ", hash: "a1b2c3d", subject: "fix(hooks): gate", refs: ["HEAD -> main", "origin/main", "tag: v1"], author: "Wayne", when: "1700000000", full: "a1b2c3dfull", parents: ["p1", "p2"] },
+    { graph: "| * ", hash: "9f8e7d6", subject: "wip", refs: [], author: "Wayne", when: "1699990000", full: "9f8e7d6full", parents: [] },
     { graph: "|/" },
   ]);
 });
@@ -241,4 +241,36 @@ test("logRefs picks the graph's refs: all or current branch, with or without rem
   assert.deepEqual(logRefs(false, false, "main"), ["HEAD", "--decorate-refs-exclude=refs/remotes"]);
   // Detached HEAD has no branch name to match on the remote.
   assert.deepEqual(logRefs(false, true, ""), ["HEAD"]);
+});
+
+test("defaultBase takes origin/HEAD's target, else main, else master, from one git call", async () => {
+  const fake = (stdout, code = 0) => { const calls = []; const git = async (args) => { calls.push(args); return { code, stdout }; }; return { git, calls }; };
+  let f = fake("refs/heads/main \nrefs/remotes/origin/HEAD origin/develop\n");
+  assert.equal(await defaultBase(f.git), "origin/develop");
+  assert.equal(f.calls.length, 1);
+  assert.equal(await defaultBase(fake("refs/heads/main \nrefs/heads/master \n").git), "main");
+  assert.equal(await defaultBase(fake("refs/heads/master \n").git), "master");
+  assert.equal(await defaultBase(fake("").git), null);
+  assert.equal(await defaultBase(fake("", 128).git), null);
+});
+
+test("logMarks finds unpushed commits and merged branches from the log rows", () => {
+  // f (feat) ← e ← d (origin/main, main, old) ← c ← b (HEAD -> wip) ; a: tag on c's parent line
+  const row = (full, refs, parents) => ({ graph: "* ", full, refs, parents });
+  const rows = [
+    row("b", ["HEAD -> wip"], ["c"]), row("f", ["feat"], ["e"]), row("e", [], ["d"]),
+    row("d", ["origin/main", "origin/HEAD", "main", "old"], ["c"]), { graph: "|/" }, row("c", ["tag: v1"], []),
+  ];
+  const m = logMarks(rows, ["origin"], "origin/main");
+  assert.deepEqual([...m.unpushed].sort(), ["b", "e", "f"]);
+  // main is the base's own branch; wip and feat aren't in origin/main.
+  assert.deepEqual(m.merged, ["old"]);
+  assert.deepEqual([...logMarks(rows, [], "main").unpushed], []);
+  assert.deepEqual(logMarks(rows, ["origin"], null).merged, []);
+});
+
+test("lineCount matches wrapParts' line count", () => {
+  for (const text of ["", "short", "ln.code !== 0 ? up", "a 改成ok", "abcdefghij".repeat(9), "同步".repeat(30), "x ".repeat(50)])
+    for (const cols of [3, 6, 10, 20, 40])
+      assert.equal(lineCount(text, cols), wrapParts([{ text, mark: false }], cols).length, `${JSON.stringify(text)} @ ${cols}`);
 });

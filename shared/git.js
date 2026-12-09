@@ -3,7 +3,7 @@
 // Reads write nothing under .git (no index refresh or lock, no fsmonitor cookie), as in the changes mod.
 export const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
 const US = "\x1f";
-export const LOG_FORMAT = `--format=${US}%h${US}%s${US}%D${US}%an${US}%ct${US}%H`;
+export const LOG_FORMAT = `--format=${US}%h${US}%s${US}%D${US}%an${US}%ct${US}%H${US}%P`;
 export const ICON = { ok: "✓", fail: "✗", run: "●", none: "–" };
 // glab boxes its errors: a line holding only "ERROR" comes first, the message after it.
 export const firstLine = (s) => ((s ?? "").split("\n").map((l) => l.trim()).find((l) => l && l !== "ERROR") ?? "").slice(0, 160);
@@ -12,9 +12,35 @@ export function parseLog(text) {
   return text.split("\n").filter((l) => l.trim()).map((line) => {
     const at = line.indexOf(US);
     if (at < 0) return { graph: line.trimEnd() };
-    const [hash, subject, refs, author, when, full] = line.slice(at + 1).split(US);
-    return { graph: line.slice(0, at), hash, subject, refs: refs ? refs.split(", ") : [], author, when, full };
+    const [hash, subject, refs, author, when, full, parents] = line.slice(at + 1).split(US);
+    return { graph: line.slice(0, at), hash, subject, refs: refs ? refs.split(", ") : [], author, when, full, parents: parents ? parents.split(" ") : [] };
   });
+}
+
+// Unpushed commits and branches merged into `base`, worked out from parseLog rows of `git log --all --date-order`
+// instead of two more git processes. Exact for the rows shown: date order lists a commit after all its children,
+// so any path from a tip in the rows to a commit in the rows stays inside them.
+export function logMarks(rows, remotes, base) {
+  const name = (ref) => ref.replace(/^HEAD -> /, "");
+  const remote = (ref) => remotes.some((rm) => name(ref).startsWith(`${rm}/`));
+  const local = (ref) => !ref.startsWith("tag: ") && ref !== "HEAD" && !remote(ref);
+  const byHash = new Map(rows.filter((r) => r.full).map((r) => [r.full, r]));
+  const reach = (pick) => {
+    const seen = new Set(), stack = rows.filter((r) => r.full && r.refs.some(pick)).map((r) => r.full);
+    while (stack.length) {
+      const h = stack.pop();
+      if (seen.has(h) || !byHash.has(h)) continue;
+      seen.add(h);
+      stack.push(...byHash.get(h).parents);
+    }
+    return seen;
+  };
+  const pushed = reach(remote), inBase = base ? reach((ref) => name(ref) === base) : new Set();
+  // Without a remote every commit would read as unpushed: mark nothing then.
+  const unpushed = remotes.length ? [...reach(local)].filter((h) => !pushed.has(h)) : [];
+  const short = base?.replace(/^origin\//, "");
+  const merged = rows.filter((r) => inBase.has(r.full)).flatMap((r) => r.refs.filter(local).map(name)).filter((b) => b !== short);
+  return { unpushed: new Set(unpushed), merged };
 }
 
 // Unix seconds (%ct) as 剛剛 / Nm / Nh / Nd, as the Agents list writes it.
@@ -172,6 +198,10 @@ export function wrapParts(parts, cols) {
   });
 }
 
+// wrapParts(...).length without wrapping when the line fits (most do). Marks never move a break,
+// so a line's count is the same marked or not.
+export const lineCount = (text, cols) => (text.length * 2 <= cols || cells(text) <= cols ? 1 : wrapParts([{ text, mark: false }], cols).length);
+
 // One file's `git show -p` → { hunks: [{ old, next, note, lines: [{ kind: " "|"-"|"+", text }] }], binary }.
 // Lines before the first @@ (diff --git, index, ---/+++, mode, rename) only repeat what the header shows.
 export function parsePatch(text) {
@@ -267,11 +297,12 @@ const norm = (p) => p.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
 export const samePath = (a, b) => Boolean(a && b) && norm(a) === norm(b);
 
 // origin/HEAD, else main, else master: what "merged" is measured against. Null if none exists.
+// One for-each-ref, not a git per candidate: each git process costs ~150 ms to start on Windows.
 export async function defaultBase(git) {
-  const head = await git(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]);
-  if (head.code === 0 && head.stdout.trim()) return head.stdout.trim();
-  for (const name of ["main", "master"]) if ((await git(["rev-parse", "--verify", "--quiet", name])).code === 0) return name;
-  return null;
+  const r = await git(["for-each-ref", "--format=%(refname) %(symref:short)", "refs/remotes/origin/HEAD", "refs/heads/main", "refs/heads/master"]);
+  if (r.code !== 0) return null;
+  const refs = new Map(r.stdout.split("\n").filter(Boolean).map((l) => l.split(" ")));
+  return refs.get("refs/remotes/origin/HEAD") || (refs.has("refs/heads/main") ? "main" : refs.has("refs/heads/master") ? "master" : null);
 }
 
 // Local branches merged into base, minus base itself and the checked-out one.

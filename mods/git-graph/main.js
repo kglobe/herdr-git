@@ -2,7 +2,7 @@ import { View, div, svg, PathBuilder } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, v_virtual_list } from "gpui-base";
 import { spaces, panes, focused, run, theme, settings, shared, setShared, watchFolder, checking, props } from "herdr";
 // git.js / repo.js come from the repo's shared/ folder: install.ps1 copies them in (mods can't import across folders).
-import { LOG_FORMAT, SHOW_FORMAT, ICON, firstLine, parseLog, ago, splitSubject, parseWorktrees, parseShow, samePath, defaultBase, mergedBranches, logRefs, wrapParts } from "./git.js";
+import { LOG_FORMAT, SHOW_FORMAT, ICON, firstLine, parseLog, ago, splitSubject, parseWorktrees, parseShow, samePath, defaultBase, mergedBranches, logRefs, logMarks, wrapParts } from "./git.js";
 import { repoCwd, remoteKey, gitIn } from "./repo.js";
 
 const LIMIT = 300;
@@ -50,9 +50,12 @@ export default class GitGraph extends View {
     this.tab = props()?.tab ?? "graph"; this.rows = []; this.detail = [];
     this.unpushed = new Set(); this.merged = new Set(); this.remotes = []; this.trees = []; this.wide = false;
     this.all = true; this.showRemotes = true;
+    // cwd → its last load (see refresh).
+    this.seen = new Map();
     if (checking()) return;
-    // Debounce: a burst of .git changes (a commit, a fetch) sets dirty; this reloads at most every 2 s.
-    cx.timer.every(2000, (cx) => { if (this.dirty) this.refresh(cx); });
+    // Debounce: a burst of .git changes (a commit, a fetch) sets dirty; this reloads at most every 0.5 s
+    // (such a reload is one git log, see refresh).
+    cx.timer.every(500, (cx) => { if (this.dirty) this.refresh(cx); });
   }
 
   // The common dir, so a linked worktree (whose .git is a file) still sees commits and ref moves.
@@ -74,38 +77,59 @@ export default class GitGraph extends View {
 
   refresh(cx) {
     if (checking()) return;
-    // A load already running may use stale args (filter, cwd): the 2 s timer reloads after it.
+    const cwd = this.cwd, seen = this.seen.get(cwd);
+    // A folder shown before comes back at once from its last load; the reload below brings it up to date.
+    if (cwd !== this.context && seen) this.show(seen);
+    // A load already running may use stale args (filter, cwd): the 0.5 s timer reloads after it.
     if (this.loading) { this.dirty = true; return; }
-    const cwd = this.context = this.cwd;
-    this.dirty = false;
+    // Each git process costs ~150 ms to start on Windows, and parallel ones queue: what only changes by hand
+    // (root, remotes, worktrees, base) is read on a folder switch or the refresh button; a .git change runs one git log.
+    const full = cwd !== this.context || this.full || !seen;
+    this.context = cwd; this.dirty = false; this.full = false;
     if (!cwd) { this.root = null; this.rows = []; this.error = null; this.watch(null, cx); return; }
     this.loading = true;
     cx.spawn(async (cx) => {
       try {
-        const top = await gitIn(cwd)(["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir", "--abbrev-ref", "HEAD"]);
+        const git = gitIn(cwd), infoP = full ? this.folder(git) : Promise.resolve(seen);
+        // The current-branch view with remotes names the branch in its refs.
+        const branch = !this.all && this.showRemotes ? (await infoP)?.branch ?? "" : "";
+        // logMarks needs every branch and remote in the log; the other views ask git.
+        const walk = this.all && this.showRemotes;
+        const [info, log, ahead, merged] = await Promise.all([infoP,
+          git(["log", "--graph", ...logRefs(this.all, this.showRemotes, branch), "--date-order", "-n", String(LIMIT), LOG_FORMAT]),
+          walk ? null : git(["log", "--branches", "--not", "--remotes", "--format=%H", "-n", String(LIMIT)]),
+          walk ? null : infoP.then((i) => (i?.base ? mergedBranches(git, i.base, "") : []))]);
         if (cwd !== this.cwd) return;
-        if (top.code !== 0) { this.root = null; this.rows = []; this.error = "不是 git repo"; this.watch(null, cx); return; }
-        const [root, common, head] = top.stdout.trim().split("\n");
-        const git = gitIn(root), current = head === "HEAD" ? "" : head;
-        const [log, remotes, trees, base] = await Promise.all([
-          git(["log", "--graph", ...logRefs(this.all, this.showRemotes, current), "--date-order", "-n", String(LIMIT), LOG_FORMAT]),
-          git(["remote"]), git(["worktree", "list", "--porcelain"]), defaultBase(git)]);
+        if (!info) { this.seen.delete(cwd); this.root = null; this.rows = []; this.error = "不是 git repo"; this.watch(null, cx); return; }
         if (log.code !== 0) throw new Error(firstLine(log.stderr));
-        const names = remotes.stdout.split("\n").filter(Boolean);
+        const rows = parseLog(log.stdout), at = rows.flatMap((r) => r.refs ?? []).find((ref) => ref === "HEAD" || ref.startsWith("HEAD -> "));
+        // HEAD's commit can be older than the rows shown: then the branch rev-parse read last.
+        const current = at ? at.replace(/^HEAD( -> )?/, "") : info.branch;
         // Without a remote every commit would read as unpushed: mark nothing then.
-        const [ahead, merged] = await Promise.all([
-          names.length ? git(["log", "--branches", "--not", "--remotes", "--format=%H", "-n", String(LIMIT)]) : null,
-          base ? mergedBranches(git, base, current) : []]);
-        if (cwd !== this.cwd) return;
-        if (root !== this.root) { this.open = null; this.detail = []; this.parsed = []; }
-        Object.assign(this, {
-          root, branch: current, rows: parseLog(log.stdout), remotes: names, merged: new Set(merged), trees: parseWorktrees(trees.stdout), error: null,
-          unpushed: new Set(ahead?.stdout.split("\n").filter(Boolean) ?? []),
-        });
-        this.watch(common, cx);
+        const marks = walk ? logMarks(rows, info.remotes, info.base) : { unpushed: new Set(info.remotes.length ? ahead.stdout.split("\n").filter(Boolean) : []), merged };
+        const state = { ...info, branch: current, rows, unpushed: marks.unpushed, merged: new Set(marks.merged.filter((b) => b !== current)) };
+        this.seen.set(cwd, state);
+        this.show(state);
+        this.watch(info.common, cx);
       } catch (e) { if (cwd === this.cwd) this.error = String(e); }
       finally { this.loading = false; cx.notify(); }
     });
+  }
+
+  // The repo cwd is in, or null when it isn't in one.
+  async folder(git) {
+    const [top, remotes, trees, base] = await Promise.all([
+      git(["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir", "--abbrev-ref", "HEAD"]),
+      git(["remote"]), git(["worktree", "list", "--porcelain"]), defaultBase(git)]);
+    if (top.code !== 0) return null;
+    const [root, common, head] = top.stdout.trim().split("\n");
+    return { root, common, base, branch: head === "HEAD" ? "" : head, remotes: remotes.stdout.split("\n").filter(Boolean), trees: parseWorktrees(trees.stdout) };
+  }
+
+  // A load's result on screen; another repo's closes the open commit.
+  show(state) {
+    if (state.root !== this.root) { this.open = null; this.detail = []; this.parsed = []; }
+    Object.assign(this, state, { error: null });
   }
 
   pick(hash, cx) {
@@ -190,7 +214,7 @@ export default class GitGraph extends View {
         .child(div().min_w(0).truncate().text_color(t.muted).child(this.root?.split(/[\\/]/).pop() ?? ""))
         .when(Boolean(this.root), (e) => e.child(this.refChip(this.branch ? `HEAD -> ${this.branch}` : "HEAD", t, t.accent)))
         .child(div().id("git-refresh").size(24).flex().items_center().justify_center().rounded(6).cursor_pointer().hover((s) => s.bg(t.hover))
-          .on_click((_e, cx) => { run("git-status.refresh"); if (this.tab === "graph") this.refresh(cx); })
+          .on_click((_e, cx) => { run("git-status.refresh"); if (this.tab === "graph") { this.full = true; this.refresh(cx); } })
           .child(svg("mods/git-graph/refresh.svg").size(14).text_color(t.muted))))
       .child(this.tab === "graph" ? this.graphView(t, mono) : this.prView(t));
   }

@@ -2,7 +2,7 @@ import { View, div } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, v_virtual_list } from "gpui-base";
 import { props, shared, theme, settings, checking, nextCommand } from "herdr";
 // git.js / repo.js come from the repo's shared/ folder: install.ps1 copies them in.
-import { parsePatch, diffRows, wordMarks, lineParts, wrapParts, untab } from "./git.js";
+import { parsePatch, diffRows, wordMarks, lineParts, wrapParts, lineCount, untab } from "./git.js";
 import { gitIn } from "./repo.js";
 
 // One file of one commit, beside git-graph. git-graph leaves the request in shared `git-diff.open`
@@ -31,7 +31,7 @@ export default class GitDiff extends View {
     if (!o || o.tab !== this.tab || o.at === this.seen || typeof o.root !== "string" || !Array.isArray(o.files)) return;
     this.seen = o.at;
     if (this.req === null && Date.now() - o.at > FRESH) return;
-    this.req = o;
+    this.req = o; this.patches = new Map();
     this.load(o.path, cx);
     this.handle.focus();
   }
@@ -40,10 +40,18 @@ export default class GitDiff extends View {
     const r = this.req, f = r?.files.find((x) => x.path === path);
     if (!f) return;
     this.path = path; this.hunks = []; this.rows = []; this.note = "載入中…";
-    cx.spawn(async (cx) => {
+    // Each file's git show, kept for this commit (promises, so a prefetch still running is shared).
+    const show = (x) => {
       // Both names of a renamed file, so -M can pair them.
-      const res = await gitIn(r.root)(["show", "--format=", "-M", "--no-color", "--no-ext-diff", "--no-textconv", "--diff-merges=first-parent",
-        r.commit, "--", ...(f.old ? [f.old] : []), f.path]).catch(() => null);
+      if (!this.patches.has(x.path)) this.patches.set(x.path, gitIn(r.root)(["show", "--format=", "-M", "--no-color", "--no-ext-diff", "--no-textconv", "--diff-merges=first-parent",
+        r.commit, "--", ...(x.old ? [x.old] : []), x.path]).catch(() => null));
+      return this.patches.get(x.path);
+    };
+    cx.spawn(async (cx) => {
+      const res = await show(f);
+      // The next file read now, so J opens it without waiting on a git process.
+      const next = r.files[r.files.indexOf(f) + 1];
+      if (next) show(next);
       if (this.req !== r || this.path !== path) return;
       if (res?.code !== 0) this.note = "無法讀取這個檔案的 diff";
       else {
@@ -63,13 +71,21 @@ export default class GitDiff extends View {
     this.layout();
   }
 
-  // Long lines wrap: each row's visual lines, at the columns the pane has now. Again when it is resized.
+  // Long lines wrap: each row's height at the columns the pane has now. Again when it is resized.
+  // Only heights are worked out for every row; marks and wrapped pieces wait for the row to be drawn
+  // (see linesAt): word diffs of thousands of rows took seconds in QuickJS.
   layout() {
     const text = this.wide && (this.req?.files.length ?? 0) > 1 ? this.paneWidth - 220 : this.paneWidth;
     this.cols = Math.max(20, Math.floor((this.mode === "split" ? text / 2 - GUTTER - 6 : text - 2 * GUTTER - 22) / CW));
+    this.lines = [];
+    const n = (cell) => (cell ? lineCount(untab(cell.text), this.cols) : 0);
+    this.heights = this.rows.map((r) => ROW * (r.kind === "hunk" ? 1 : this.mode === "split" ? Math.max(1, n(r.left), n(r.right)) : n(r)));
+  }
+
+  linesAt(i) {
     const wrap = (cell) => (cell ? wrapParts(lineParts(untab(cell.text), cell.kind === " " ? null : wordMarks(untab(cell.text), cell.pair == null ? null : untab(cell.pair))), this.cols) : []);
-    this.lines = this.rows.map((r) => (r.kind === "hunk" ? null : this.mode === "split" ? [wrap(r.left), wrap(r.right)] : wrap(r)));
-    this.heights = this.lines.map((l) => ROW * (l === null ? 1 : this.mode === "split" ? Math.max(1, l[0].length, l[1].length) : l.length));
+    const r = this.rows[i];
+    return (this.lines[i] ??= this.mode === "split" ? [wrap(r.left), wrap(r.right)] : wrap(r));
   }
 
   step(by, cx) {
@@ -105,13 +121,14 @@ export default class GitDiff extends View {
           .when(at === "r", (e) => e.border_l(1).border_color(t.border))
           .when(Boolean(cell), (e) => e.child(this.num(cell.n, t)).child(this.text(lines, cell.kind, t)));
       };
-      return base().child(side(r.left, this.lines[i][0], "l")).child(side(r.right, this.lines[i][1], "r"));
+      const [left, right] = this.linesAt(i);
+      return base().child(side(r.left, left, "l")).child(side(r.right, right, "r"));
     }
     const bg = this.tint(r.kind, t);
     return base().when(Boolean(bg), (e) => e.bg(bg))
       .child(this.num(r.old, t)).child(this.num(r.next, t))
       .child(div().w(14).h(ROW).flex_none().flex().items_center().text_color(r.kind === "+" ? t.ansi2 : r.kind === "-" ? t.ansi1 : t.muted).child(r.kind === " " ? "" : r.kind))
-      .child(this.text(this.lines[i], r.kind, t));
+      .child(this.text(this.linesAt(i), r.kind, t));
   }
 
   render(cx) {

@@ -9,7 +9,10 @@ const LIMIT = 300;
 // Fixed palette, not the terminal's ANSI colors: themes often mute those until adjacent lanes blur together.
 // Matches agent-home's graphite-cyan theme (cyan accent, no purple); warm and cool alternate so neighbours differ.
 const LANES = ["#5cc8d6", "#e5c07b", "#7aa7ff", "#f08a7e", "#8fc98a", "#e58fb0"];
-const laneColor = (p) => LANES[((p + 1) >> 1) % LANES.length];
+// The same hues, dark enough for 4.5:1 on a light theme's background (the set above is 1.6:1 on cream).
+const LIGHT_LANES = ["#13594b", "#614e00", "#325275", "#9a1e2a", "#3f572a", "#6b3d7f"];
+const isLight = (bg) => { const n = parseInt(bg.slice(1, 7), 16); return 0.299 * (n >> 16) + 0.587 * ((n >> 8) & 255) + 0.114 * (n & 255) > 128; };
+const laneColor = (p, t) => (isLight(t.background) ? LIGHT_LANES : LANES)[((p + 1) >> 1) % LANES.length];
 // Graph geometry: px per --graph text column, commit row height, connector-only row height.
 const CW = 7, ROW = 22, LINK = 12, DETAIL_ROW = 22;
 // A column of the 12 px UI font (CJK takes two), for wrapping the commit message.
@@ -253,7 +256,7 @@ export default class GitGraph extends View {
     const g = this.rows[i].graph, up = this.rows[i - 1]?.graph ?? "", down = this.rows[i + 1]?.graph ?? "";
     const h = this.rows[i].hash ? ROW : LINK, x = (p) => p * CW + CW / 2;
     const strokes = new Map(), dots = [];
-    const color = laneColor;
+    const color = (p) => laneColor(p, t);
     const line = (p) => { const c = color(p); if (!strokes.has(c)) strokes.set(c, PathBuilder.stroke(2)); return strokes.get(c); };
     for (let p = 0; p < g.length; p++) {
       const ch = g[p];
@@ -295,7 +298,7 @@ export default class GitGraph extends View {
       .child(h_flex().flex_1().min_w(0)
         .when(Boolean(prefix), (e) => e.child(div().flex_none().text_color(t.muted).child(prefix)))
         .child(div().min_w(0).truncate().child(rest)))
-      .children(r.refs.filter((ref) => !ref.endsWith("/HEAD")).map((ref) => this.refChip(ref, t, laneColor(r.graph.indexOf("*")))))
+      .children(r.refs.filter((ref) => !ref.endsWith("/HEAD")).map((ref) => this.refChip(ref, t, laneColor(r.graph.indexOf("*"), t))))
       .when(tip && this.unpushed.has(r.full), (e) => e.child(small("↑ 未push", t.working)))
       // Time always (narrow panes too), author only when there's room.
       .when(this.wide, (e) => e.child(small(r.author, t.muted).w(90).truncate()))

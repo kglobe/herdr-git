@@ -3,7 +3,7 @@ import { h_flex } from "gpui-base";
 import { panes, focused, run, theme, shared, setShared, nextCommand, checking } from "herdr";
 // git.js / repo.js come from the repo's shared/ folder: install.ps1 copies them in (mods can't import across folders).
 import { firstLine, remoteKind, remoteRepo,remoteData, issueRows, summary, defaultBase, mergedBranches, fetchError, fetchDue, fetchResult, fetchStopped } from "./git.js";
-import { repoCwd, remoteKey, gitIn, execHere } from "./repo.js";
+import { repoCwd, remoteKey, gitIn, execHere, machine } from "./repo.js";
 
 const CLI = {
   github: [["gh", ["pr", "list", "--json", "number,title,headRefName,isDraft,reviewDecision,statusCheckRollup,url"]],
@@ -53,11 +53,12 @@ export default class GitStatus extends View {
     this.loading = true;
     cx.spawn(async (cx) => {
       try {
-        const top = await gitIn(cwd)(["rev-parse", "--show-toplevel", "--abbrev-ref", "HEAD"]);
+        const on = machine();
+        const top = await gitIn(cwd, on)(["rev-parse", "--show-toplevel", "--abbrev-ref", "HEAD"]);
         if (cwd !== this.cwd) return;
         if (top.code !== 0) { this.root = null; return; }
         const [root, branch] = top.stdout.trim().split("\n");
-        const git = gitIn(root);
+        const git = gitIn(root, on);
         const base = await defaultBase(git);
         this.deletable = base ? (await mergedBranches(git, base, branch)).length : 0;
         const moved = root !== this.root;
@@ -82,7 +83,7 @@ export default class GitStatus extends View {
     if ((await git(["remote", "get-url", "origin"])).code !== 0) return this.fetches.set(root, fetchResult(undefined, null, Date.now()));
     const ssh = (await git(["config", "core.sshCommand"])).stdout.trim() || "ssh";
     const r = await execHere("git", ["-c", "credential.interactive=never", "-c", `core.sshCommand=${ssh} -o BatchMode=yes -o ConnectTimeout=10`,
-      "-c", "gc.auto=0", "-c", "maintenance.auto=false", "fetch", "--quiet", "origin"], { cwd: root, timeout: 30000 })
+      "-c", "gc.auto=0", "-c", "maintenance.auto=false", "fetch", "--quiet", "origin"], { cwd: root, timeout: 30000 }, git.on)
       .catch((e) => ({ code: 1, stderr: String(e) }));
     const error = r.code ? fetchError(r.stderr || r.stdout) : null;
     this.fetches.set(root, fetchResult(this.fetches.get(root), error, Date.now()));
@@ -99,7 +100,7 @@ export default class GitStatus extends View {
     const repo = kind === "gitlab" ? ["-R", remoteRepo(url.stdout.trim())] : [];
     try {
       // Self-hosted GitLab can take 30 s+ per call, slower still with three in parallel.
-      const [pr, ci, issue] = await Promise.all(CLI[kind].map(([cmd, args]) => execHere(cmd,[...args, ...repo], { cwd: root, timeout: 90000 })));
+      const [pr, ci, issue] = await Promise.all(CLI[kind].map(([cmd, args]) => execHere(cmd,[...args, ...repo], { cwd: root, timeout: 90000 }, git.on)));
       if (pr.code !== 0) return this.store(root, { kind, error: `${cli}：${firstLine(pr.stderr || pr.stdout)}` });
       // Pipelines can be off or forbidden (403) per project, like issues: show the MRs without CI state.
       const runs = ci.code === 0 ? JSON.parse(ci.stdout) : [];

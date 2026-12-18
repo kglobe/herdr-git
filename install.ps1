@@ -1,4 +1,4 @@
-# Installs git-graph, git-diff and git-status, a tabs-git clone of the tabs mod with a Git button, a
+# Installs git-graph, git-diff, git-status, my-files, a tabs-git clone of the tabs mod with a Git button, a
 # git-status block in main-wintoast's status row and ctrl-shift-g. Re-run to update.
 $ErrorActionPreference = 'Stop'
 $app = if ($env:HERDR_APP_HOME) { $env:HERDR_APP_HOME } else { "$env:USERPROFILE\.config\herdr-app" }
@@ -13,6 +13,12 @@ foreach ($name in 'git-graph', 'git-status', 'git-diff') {
     Copy-Item "$PSScriptRoot\mods\$name\main.js", "$PSScriptRoot\mods\$name\mod.json", "$PSScriptRoot\mods\$name\*.svg", "$PSScriptRoot\shared\*.js" $to -Force
     if ("$to" -ne $dir) { Move-Item $to $dir }
 }
+
+# my-files: the files panel (main-wintoast's files block), opening supported files in file-view, WSL ones too.
+$dir = "$app\mods\my-files"
+$to = if (Test-Path $dir) { $dir } else { New-Item -ItemType Directory -Force "$app\.staging-my-files" }
+Copy-Item "$PSScriptRoot\mods\my-files\*.js", "$PSScriptRoot\mods\my-files\mod.json" $to -Force
+if ("$to" -ne $dir) { Move-Item $to $dir }
 
 # tabs-git: a fresh clone of the built-in tabs each run, so tabs updates carry over.
 $tabs = "$app\mods\tabs-git"
@@ -59,7 +65,7 @@ if (-not $k.global.'ctrl-shift-g') {
     [IO.File]::WriteAllText($keys, ($k | ConvertTo-Json -Depth 100))
 }
 
-foreach ($name in 'git-graph', 'git-status', 'git-diff', 'tabs-git') {
+foreach ($name in 'git-graph', 'git-status', 'git-diff', 'tabs-git', 'my-files') {
     & $herdr check "$app\mods\$name"
     if ($LASTEXITCODE) { throw "herdr-app check $name failed" }
 }

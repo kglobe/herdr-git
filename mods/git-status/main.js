@@ -1,9 +1,9 @@
 import { View, div } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { panes, focused, exec, run, theme, shared, setShared, nextCommand, checking } from "herdr";
+import { panes, focused, run, theme, shared, setShared, nextCommand, checking } from "herdr";
 // git.js / repo.js come from the repo's shared/ folder: install.ps1 copies them in (mods can't import across folders).
 import { firstLine, remoteKind, remoteRepo,remoteData, issueRows, summary, defaultBase, mergedBranches, fetchError, fetchDue, fetchResult, fetchStopped } from "./git.js";
-import { repoCwd, remoteKey, gitIn } from "./repo.js";
+import { repoCwd, remoteKey, gitIn, execHere } from "./repo.js";
 
 const CLI = {
   github: [["gh", ["pr", "list", "--json", "number,title,headRefName,isDraft,reviewDecision,statusCheckRollup,url"]],
@@ -76,12 +76,12 @@ export default class GitStatus extends View {
 
   // `git fetch origin` so the graph shows remote commits. Nothing here can answer a prompt, so none may appear:
   // no GCM window, SSH in batch mode (keeping the user's own ssh command), no auto gc holding locks.
-  // exec, not gitIn: this writes refs (READ's --no-optional-locks is for reads) and needs a timeout.
+  // execHere, not gitIn: this writes refs (READ's --no-optional-locks is for reads) and needs a timeout.
   async fetch(root, git) {
     // No origin: fetchRemote already says so; count it as a quiet success so it isn't retried every tick.
     if ((await git(["remote", "get-url", "origin"])).code !== 0) return this.fetches.set(root, fetchResult(undefined, null, Date.now()));
     const ssh = (await git(["config", "core.sshCommand"])).stdout.trim() || "ssh";
-    const r = await exec("git", ["-c", "credential.interactive=never", "-c", `core.sshCommand=${ssh} -o BatchMode=yes -o ConnectTimeout=10`,
+    const r = await execHere("git", ["-c", "credential.interactive=never", "-c", `core.sshCommand=${ssh} -o BatchMode=yes -o ConnectTimeout=10`,
       "-c", "gc.auto=0", "-c", "maintenance.auto=false", "fetch", "--quiet", "origin"], { cwd: root, timeout: 30000 })
       .catch((e) => ({ code: 1, stderr: String(e) }));
     const error = r.code ? fetchError(r.stderr || r.stdout) : null;
@@ -99,7 +99,7 @@ export default class GitStatus extends View {
     const repo = kind === "gitlab" ? ["-R", remoteRepo(url.stdout.trim())] : [];
     try {
       // Self-hosted GitLab can take 30 s+ per call, slower still with three in parallel.
-      const [pr, ci, issue] = await Promise.all(CLI[kind].map(([cmd, args]) => exec(cmd, [...args, ...repo], { cwd: root, timeout: 90000 })));
+      const [pr, ci, issue] = await Promise.all(CLI[kind].map(([cmd, args]) => execHere(cmd,[...args, ...repo], { cwd: root, timeout: 90000 })));
       if (pr.code !== 0) return this.store(root, { kind, error: `${cli}：${firstLine(pr.stderr || pr.stdout)}` });
       // Pipelines can be off or forbidden (403) per project, like issues: show the MRs without CI state.
       const runs = ci.code === 0 ? JSON.parse(ci.stdout) : [];

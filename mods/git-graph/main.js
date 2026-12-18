@@ -3,7 +3,7 @@ import { v_flex, h_flex, Scrollbar, v_virtual_list } from "gpui-base";
 import { spaces, panes, focused, run, theme, settings, shared, setShared, watchFolder, checking, props } from "herdr";
 // git.js / repo.js come from the repo's shared/ folder: install.ps1 copies them in (mods can't import across folders).
 import { LOG_FORMAT, SHOW_FORMAT, ICON, firstLine, parseLog, ago, splitSubject, parseWorktrees, parseShow, samePath, defaultBase, mergedBranches, logRefs, logMarks, wrapParts } from "./git.js";
-import { repoCwd, remoteKey, gitIn } from "./repo.js";
+import { repoCwd, remoteKey, gitIn, machine } from "./repo.js";
 
 const LIMIT = 300;
 // Fixed palette, not the terminal's ANSI colors: themes often mute those until adjacent lanes blur together.
@@ -59,6 +59,8 @@ export default class GitGraph extends View {
     // Debounce: a burst of .git changes (a commit, a fetch) sets dirty; this reloads at most every 0.5 s
     // (such a reload is one git log, see refresh).
     cx.timer.every(500, (cx) => { if (this.dirty) this.refresh(cx); });
+    // watchFolder only follows this computer's folders: on another machine the graph is re-read every 10 s instead.
+    cx.timer.every(10000, () => { if (machine() && this.cwd) this.dirty = true; });
   }
 
   // The common dir, so a linked worktree (whose .git is a file) still sees commits and ref moves.
@@ -113,7 +115,7 @@ export default class GitGraph extends View {
         const state = { ...info, branch: current, rows, unpushed: marks.unpushed, merged: new Set(marks.merged.filter((b) => b !== current)) };
         this.seen.set(cwd, state);
         this.show(state);
-        this.watch(info.common, cx);
+        this.watch(machine() ? null : info.common, cx);
       } catch (e) { if (cwd === this.cwd) this.error = String(e); }
       finally { this.loading = false; cx.notify(); }
     });
@@ -186,9 +188,9 @@ export default class GitGraph extends View {
 
   // An open space for that checkout, else a new space there.
   gotoTree(path) {
-    const space = spaces().find((s) => !s.machine && samePath(s.folder, path));
+    const on = machine(), space = spaces().find((s) => (s.machine ?? null) === on && samePath(s.folder, path));
     if (space) run("space.select", { id: space.id });
-    else run("space.new", { folder: path });
+    else run("space.new", { folder: path, ...(on ? { machine: on } : {}) });
   }
 
   render(cx) {

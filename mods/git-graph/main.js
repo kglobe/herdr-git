@@ -190,7 +190,8 @@ export default class GitGraph extends View {
   gotoTree(path) {
     const on = machine(), space = spaces().find((s) => (s.machine ?? null) === on && samePath(s.folder, path));
     if (space) run("space.select", { id: space.id });
-    else run("space.new", { folder: path, ...(on ? { machine: on } : {}) });
+    // machine "" is this computer: left out, space.new takes the shown space's machine.
+    else run("space.new", { folder: path, machine: on ?? "" });
   }
 
   render(cx) {
